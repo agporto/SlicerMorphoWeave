@@ -8,7 +8,6 @@ set(MODULE_PYTHON_SCRIPTS
 
 set(MODULE_PYTHON_RESOURCES
   Resources/Icons/${MODULE_NAME}.png
-  Resources/Python/__init__.py
   Resources/Python/PoseEMTemplate.py
   )
 
@@ -28,4 +27,7 @@ if(BUILD_TESTING)
   slicer_add_python_unittest(SCRIPT ${MODULE_NAME}.py)
   slicer_add_python_unittest(SCRIPT Testing/Python/PoseEMTemplateTest.py)
   slicer_add_python_unittest(SCRIPT Testing/Python/SSMSelectionTest.py)
+  slicer_add_python_unittest(SCRIPT Testing/Python/RustcpdVersionPolicyTest.py)
+  slicer_add_python_unittest(SCRIPT Testing/Python/GeometryCorrectnessTest.py)
+  slicer_add_python_unittest(SCRIPT Testing/Python/BatchResultTest.py)
 endif()
