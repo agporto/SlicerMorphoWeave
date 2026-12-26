@@ -9,6 +9,8 @@ set(MODULE_PYTHON_SCRIPTS
 set(MODULE_PYTHON_RESOURCES
   Resources/Icons/${MODULE_NAME}.png
   Resources/Python/PoseEMTemplate.py
+  Resources/Python/FastSSM.py
+  Resources/Python/FastSSMTraining.py
   )
 
 #-----------------------------------------------------------------------------
@@ -30,4 +32,6 @@ if(BUILD_TESTING)
   slicer_add_python_unittest(SCRIPT Testing/Python/RustcpdVersionPolicyTest.py)
   slicer_add_python_unittest(SCRIPT Testing/Python/GeometryCorrectnessTest.py)
   slicer_add_python_unittest(SCRIPT Testing/Python/BatchResultTest.py)
+  slicer_add_python_unittest(SCRIPT Testing/Python/FastSSMTest.py)
+  slicer_add_python_unittest(SCRIPT Testing/Python/FastTransferTest.py)
 endif()

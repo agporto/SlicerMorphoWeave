@@ -289,7 +289,7 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
     if not np.isfinite(numpy_support.vtk_to_numpy(poly.GetPoints().GetData())).all():
       raise ValueError(f"Template model contains non-finite coordinates: {path}")
 
-  def ingestSSMDatabase(self, dbPath, templateModelPath, templateLandmarksPath, sparseLandmarksPath, populationDir, progress_callback=None, libraryRootPath=None):
+  def ingestSSMDatabase(self, dbPath, templateModelPath, templateLandmarksPath, sparseLandmarksPath, populationDir, progress_callback=None, libraryRootPath=None, fastSSMPath=None):
     def update_progress(p, msg):
       if progress_callback:
         try: progress_callback(p, msg)
@@ -305,6 +305,13 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
       # Validate every input before creating or replacing the database entry.
       for source in (templateModelPath, templateLandmarksPath, sparseLandmarksPath):
         if not os.path.isfile(source): raise ValueError(f"Required template file not found: {source}")
+      # A reused atlas folder may still contain a previous generation's calibration.
+      # Only the builder knows whether this run actually produced one.
+      companion = None
+      if fastSSMPath is not None:
+        companion = Path(templateModelPath).absolute().with_name("fastssm.npz")
+        if Path(fastSSMPath).absolute() != companion or companion.is_symlink() or not companion.is_file():
+          raise ValueError("Expected a regular fastssm.npz file beside the template model.")
       self._validate_model_file(templateModelPath)
       dense, dense_metadata = self._markups_data_ras(templateLandmarksPath)
       sparse = self._markups_points_ras(sparseLandmarksPath)
@@ -334,6 +341,12 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
       np.savez_compressed(os.path.join(stage, 'ssm_model.npz'), mean_shape=mean, modes=modes, eigenvalues=eigenvalues)
       manifest = {'version': 1, 'files': {'model': modelFile, 'dense': denseFile, 'sparse': sparseFile, 'ssm': 'ssm_model.npz'},
                   'counts': {'dense': len(dense), 'sparse': len(sparse)}}
+      if companion is not None:
+        staged = Path(stage) / companion.name
+        shutil.copy2(companion, staged, follow_symlinks=False)
+        if staged.is_symlink() or not staged.is_file() or staged.stat().st_size != companion.stat().st_size:
+          raise ValueError("Staged FastSSM file failed verification.")
+        manifest['files']['fastssm'] = staged.name
       with open(os.path.join(stage, 'manifest.json'), 'w', encoding='utf-8') as f: json.dump(manifest, f, indent=2)
       # Read back the staged generation before publishing it.
       self._validate_model_file(os.path.join(stage, modelFile))
@@ -377,6 +390,7 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
       dbName=Path(dbPath).name
       manifest_path=os.path.join(dbPath,"manifest.json")
       modelFile=lmFile=sparseFile=ssmFile=None
+      fastSSMPath = None
       if os.path.exists(manifest_path):
         with open(manifest_path, 'r', encoding='utf-8') as manifest_stream:
           man = json.load(manifest_stream)
@@ -385,6 +399,12 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
         lmFile=os.path.join(dbPath,files.get("dense",""))
         sparseFile=os.path.join(dbPath,files.get("sparse",""))
         ssmFile=os.path.join(dbPath,files.get("ssm","ssm_model.npz"))
+        if "fastssm" in files:
+          companion = Path(dbPath).resolve() / "fastssm.npz"
+          if files["fastssm"] == companion.name and not companion.is_symlink() and companion.is_file():
+            fastSSMPath = str(companion)
+          else:
+            logging.warning("Ignoring missing or unsafe FastSSM companion in %s", dbName)
       else:
         files=sorted(os.listdir(dbPath))
         models=[f for f in files if f.lower().endswith((".ply",".vtk",".vtp",".stl"))]
@@ -446,6 +466,8 @@ class MorphoWeaveModelLibraryLogic(ScriptedLoadableModuleLogic):
       for i in range(n_modes): t.GetColumn(i+1).SetName(f"mode_{i}")
       tableNode.SetAttribute("ssm_eigenvalues", json.dumps(eigenvalues.tolist()))
       tableNode.SetAttribute("ssm_npoints", str(needed_pts))
+      if fastSSMPath is not None:
+        tableNode.SetAttribute("MorphoWeave.FastSSMPath", fastSSMPath)
       return True, f"SSM '{dbName}' loaded. Table Node has {n_modes} modes."
     except Exception as e:
       return False, f"Error loading database: {e}"

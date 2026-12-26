@@ -125,8 +125,8 @@ class ModelLibraryCorrectnessTest(unittest.TestCase):
             updateMarkupsControlPointsFromArray=lambda node, array: setattr(node, 'points', np.array(array)),
             arrayFromModelPoints=lambda node: coordinates(node.poly))
 
-    def ingest(self):
-        return self.logic.ingestSSMDatabase(str(self.database), str(self.model), str(self.dense), str(self.sparse), str(self.population))
+    def ingest(self, **kwargs):
+        return self.logic.ingestSSMDatabase(str(self.database), str(self.model), str(self.dense), str(self.sparse), str(self.population), **kwargs)
 
     def snapshot(self):
         return {p.relative_to(self.database).as_posix(): p.read_bytes() for p in self.database.rglob('*') if p.is_file()}
@@ -339,16 +339,85 @@ class ModelLibraryCorrectnessTest(unittest.TestCase):
             self.assertFalse(self.logic.loadSSMDatabase(str(self.database))[0])
             SLICER.util.loadModel.assert_not_called()
 
-    def test_actual_loader_roundtrip_with_explicit_scene_boundaries(self):
-        self.assertTrue(self.ingest()[0]); table = TableNode()
+    def load_table(self):
+        table = TableNode()
         SLICER.util.loadModel = lambda _: Node(polydata(self.points, self.faces))
         SLICER.util.loadMarkups = lambda path: Node(points=self.logic._markups_points_ras(path))
         SLICER.util.updateTableFromArray = lambda node, array: setattr(node, 'array', array.copy())
         SLICER.mrmlScene = types.SimpleNamespace(AddNewNodeByClass=lambda *args: table)
         ok, message = self.logic.loadSSMDatabase(str(self.database)); self.assertTrue(ok, message)
+        return table
+
+    def test_actual_loader_roundtrip_with_explicit_scene_boundaries(self):
+        self.assertTrue(self.ingest()[0])
+        table = self.load_table()
         self.assertEqual(table.array.shape, (12, 2)); self.assertEqual(table.columns, {0: 'mean_shape', 1: 'mode_0'})
         self.assertEqual(table.attributes['ssm_npoints'], '4')
         self.assertGreater(json.loads(table.attributes['ssm_eigenvalues'])[0], 0)
+        self.assertNotIn('MorphoWeave.FastSSMPath', table.attributes)
+
+    def test_fastssm_is_portable_and_only_attached_for_the_current_build(self):
+        companion = self.root / 'fastssm.npz'
+        np.savez(companion, example=np.arange(3))
+        ok, message = self.ingest(fastSSMPath=str(companion))
+        self.assertTrue(ok, message)
+        manifest = json.loads((self.database / 'manifest.json').read_text())
+        self.assertEqual(manifest['files']['fastssm'], companion.name)
+        self.database = self.database.rename(self.root / 'relocated')
+        saved = self.database / companion.name
+        self.assertEqual(saved.read_bytes(), companion.read_bytes())
+        self.assertEqual(self.load_table().attributes['MorphoWeave.FastSSMPath'], str(saved))
+        self.assertTrue(self.ingest()[0])
+        self.assertTrue(companion.exists())
+        self.assertFalse(saved.exists())
+        self.assertNotIn('fastssm', json.loads((self.database / 'manifest.json').read_text())['files'])
+        self.assertNotIn('MorphoWeave.FastSSMPath', self.load_table().attributes)
+
+    def test_invalid_or_failed_fastssm_copy_keeps_previous_generation(self):
+        self.assertTrue(self.ingest()[0])
+        old = self.snapshot()
+        companion = self.root / 'fastssm.npz'
+        unrelated = self.population / 'fastssm.npz'
+        np.savez(unrelated, example=np.arange(3))
+        for source in (companion, unrelated):
+            self.assertFalse(self.ingest(fastSSMPath=source)[0])
+        companion.symlink_to(unrelated)
+        self.assertFalse(self.ingest(fastSSMPath=companion)[0])
+        companion.unlink()
+        np.savez(companion, example=np.arange(4))
+        original_copy = shutil.copy2
+        def truncate(source, target, **kwargs):
+            if source == companion:
+                Path(target).write_bytes(b'partial')
+            else:
+                original_copy(source, target, **kwargs)
+        with mock.patch.object(shutil, 'copy2', side_effect=truncate):
+            self.assertFalse(self.ingest(fastSSMPath=companion)[0])
+        self.assertEqual(self.snapshot(), old)
+        self.assertFalse(list(self.root.glob('.database.stage-*')))
+
+    def test_loader_ignores_unsafe_missing_or_unpaired_fastssm(self):
+        self.assertTrue(self.ingest()[0])
+        unrelated = self.root / 'fastssm.npz'
+        np.savez(unrelated, example=np.arange(3))
+        manifest = self.database / 'manifest.json'
+        data = json.loads(manifest.read_text())
+        saved = self.database / unrelated.name
+        for name in ('../fastssm.npz', str(unrelated), 'ssm_model.npz', 'fastssm.npz'):
+            data['files']['fastssm'] = name
+            manifest.write_text(json.dumps(data))
+            with self.subTest(name=name), self.assertLogs(level='WARNING'):
+                self.assertNotIn('MorphoWeave.FastSSMPath', self.load_table().attributes)
+        saved.symlink_to(unrelated)
+        with self.assertLogs(level='WARNING'):
+            self.assertNotIn('MorphoWeave.FastSSMPath', self.load_table().attributes)
+        saved.unlink()
+        shutil.copy2(unrelated, saved)
+        del data['files']['fastssm']
+        manifest.write_text(json.dumps(data))
+        self.assertNotIn('MorphoWeave.FastSSMPath', self.load_table().attributes)
+        manifest.unlink()
+        self.assertNotIn('MorphoWeave.FastSSMPath', self.load_table().attributes)
 
     def test_pca_full_retention_numerical_rank_and_units_both_branches(self):
         rng = np.random.default_rng(42)

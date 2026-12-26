@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 from typing import Any, Callable, Mapping, Optional
 
@@ -363,3 +363,73 @@ def run_pose_em_registration(
         hypotheses_refined=int(initial.hypotheses_refined),
         final_parameters=final_parameters,
     )
+
+
+_FAST_POSE_SETTINGS = PoseEMSettings(
+    rotation_count=193, coarse_source_count=160, coarse_target_count=160,
+    coarse_screen_iterations=3, coarse_survivor_count=32, coarse_iterations=8,
+    refine_count=4, refine_source_count=256, refine_target_count=400, refine_iterations=20,
+)
+_WIDER_POSE_SETTINGS = PoseEMSettings(
+    rotation_count=385, coarse_source_count=192, coarse_target_count=192,
+    coarse_screen_iterations=3, coarse_survivor_count=64, coarse_iterations=8,
+    refine_count=8, refine_source_count=480, refine_target_count=768, refine_iterations=24,
+    lambda_reg=1.0,
+)
+
+
+def run_fast_pose_em_registration(
+    mean: np.ndarray,
+    target: np.ndarray,
+    modes: np.ndarray,
+    eigenvalues: np.ndarray,
+    *,
+    with_scale: bool = True,
+    parallel: bool = True,
+    source_scale: float = 1.0,
+    initializer: Optional[Callable[..., Any]] = None,
+) -> PoseEMRegistrationResult:
+    """Search complete surfaces and report unresolved fits in final_parameters['fast_pose']."""
+    from scipy.spatial import cKDTree
+
+    target = np.asarray(target, dtype=np.float64)
+    if target.ndim != 2 or target.shape[1] != 3 or len(target) < 3 or not np.isfinite(target).all():
+        raise ValueError("FastPoseEM requires at least three finite target points in 3D")
+    tree = cKDTree(target)
+    spacing = float(np.median(tree.query(target, k=2)[0][:, 1]))
+    if not np.isfinite(spacing) or spacing <= 0:
+        raise ValueError("FastPoseEM requires positive median target spacing. Check duplicate points.")
+
+    # Each 385-start lattice draws 192 global rotations. Offset its seed by
+    # that count so consecutive retries explore different global directions.
+    budgets = [("fast", _FAST_POSE_SETTINGS)]
+    budgets.extend((f"wider_{i}", replace(_WIDER_POSE_SETTINGS, seed=192*i)) for i in range(4))
+    budgets.append(("standard", PoseEMSettings()))
+    gaps = []
+    best_gap = float("inf")
+    for name, settings in budgets:
+        result = run_pose_em_registration(
+            mean, target, modes, eigenvalues, replace(settings, parallel=parallel),
+            with_scale=with_scale, source_scale=source_scale, initializer=initializer,
+        )
+        if result.scale <= 0 or not np.isfinite(result.points).all():
+            raise ValueError("FastPoseEM returned an invalid fit")
+        # Compare all attempts on the same full target in world coordinates.
+        gap = float(tree.query(result.points)[0].mean() / spacing)
+        if not np.isfinite(gap):
+            raise ValueError("FastPoseEM returned a nonfinite surface gap")
+        gaps.append(gap)
+        if gap < best_gap:
+            best_gap, best, selected = gap, result, name
+        if best_gap <= 1.0:
+            break
+
+    diagnostics = {
+        "attempts": len(gaps),
+        "gaps": tuple(gaps),
+        "best_gap": best_gap,
+        "selected": selected,
+        "retried": len(gaps) > 1,
+        "review": best_gap > 1.0,
+    }
+    return replace(best, final_parameters={**best.final_parameters, "fast_pose": diagnostics})

@@ -12,6 +12,8 @@ from Resources.Python.PoseEMTemplate import (
     optimization_backend,
     pose_em_enabled,
     run_pose_em_registration,
+    run_fast_pose_em_registration,
+    transform_points,
     ssm_sample,
 )
 
@@ -288,7 +290,9 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
       cam, view = self._activeCameraAndView()
 
       # bounds → center & radius
-      b = np.array(node.GetPolyData().GetBounds(), float).reshape(3, 2)
+      bounds = [0.] * 6
+      node.GetRASBounds(bounds)
+      b = np.array(bounds).reshape(3, 2)
       center = b.mean(1)
       maxdim = np.max(b[:, 1] - b[:, 0])
       r = 0.5 * maxdim * float(margin)
@@ -403,12 +407,15 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
   def _on_param_changed(self, *args):
     self.parameterDictionary = self._read_params()
 
-  def _optimization_backend(self):
+  def _backend_index(self):
     try:
       index = int(self.optimizationBackendCombo.currentIndex)
     except TypeError:
       index = int(self.optimizationBackendCombo.currentIndex())
-    return POSE_EM_BACKEND if index == 1 else LEGACY_BACKEND
+    return index
+
+  def _optimization_backend(self):
+    return POSE_EM_BACKEND if self._backend_index() in (1, 2) else LEGACY_BACKEND
 
   def _optimization_parameters(self):
     try:
@@ -418,6 +425,7 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     parameters = dict(self.parameterDictionary)
     parameters.update({
       "optimizationBackend": self._optimization_backend(),
+      "fastPoseEM": self._backend_index() == 2,
       "opt_pcGridSteps": int(self.pcGridSteps.value),
       "opt_ransac_per_cand": int(self.ransacItersPerCand.value),
       "poseRotationCount": int(self.poseRotationCount.value),
@@ -443,12 +451,13 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
   def _onOptimizationBackendChanged(self, *args):
     pose = self._optimization_backend() == POSE_EM_BACKEND
     self.legacyOptimizationBox.visible = not pose
-    self.poseOptimizationBox.visible = pose
-    self.batchBackendLabel.setText(
-      "Template optimization backend: " +
-      ("Pose-marginalized EM (experimental)" if pose else "FPFH + RANSAC (current)")
-    )
-    if pose:
+    fast = self._backend_index() == 2
+    self.poseOptimizationBox.visible = pose and not fast
+    self.batchBackendLabel.setText("Template optimization backend: " + self.optimizationBackendCombo.currentText)
+    if fast:
+      self.optimizeButton.setText("Run FastPoseEM Optimization")
+      self.optimizeButton.setToolTip("Select the template shape on a complete surface. For direct pose recovery choose FastPoseEM in Single Run or Batch.")
+    elif pose:
       self.optimizeButton.setText("Run Experimental Pose-EM Optimization")
       self.optimizeButton.setToolTip(
         "Use pose-marginalized registration to select an SSM template shape; standard rigid alignment still runs afterward."
@@ -458,6 +467,73 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
       self.optimizeButton.setToolTip("Run the current FPFH + RANSAC template optimizer.")
 
   # ----- UI setup -----
+  _methods = ("standard", "fast_pose", "fast_ssm", "fast_pose_ssm")
+
+  def _addTransferOptions(self, layout):
+    choice = qt.QComboBox()
+    for title in ("Standard transfer", "FastPoseEM + SSM-CPD + TPS",
+                  "Revised FastSSM (roughly oriented)", "FastPoseEM + revised FastSSM (any orientation)"):
+      choice.addItem(title)
+    layout.addRow("Transfer method:", choice)
+    helpText = qt.QLabel()
+    helpText.setWordWrap(True)
+    layout.addRow(helpText)
+    path = ctk.ctkPathLineEdit()
+    path.filters = ctk.ctkPathLineEdit.Files
+    path.nameFilters = ["*.npz"]
+    path.setToolTip("Select the fastssm.npz trained by Atlas Builder for these exact template points.")
+    layout.addRow(path)
+    return choice, helpText, path
+
+  def _method(self, batch=False):
+    combo = self.batchMethod if batch else self.singleMethod
+    return self._methods[int(combo.currentIndex)]
+
+  def _syncFastModel(self, batch=False):
+    table = (self.ssmTableMultiSelector if batch else self.ssmTableSelector).currentNode()
+    path = self.batchFastModel if batch else self.singleFastModel
+    current = table.GetAttribute("MorphoWeave.FastSSMPath") if table else None
+    key = "_batchAutoModel" if batch else "_singleAutoModel"
+    if not path.currentPath or path.currentPath == getattr(self, key, ""):
+      path.currentPath = current or ""
+    setattr(self, key, current or "")
+
+  def _updateTransferOptions(self, batch=False):
+    method = self._method(batch)
+    standard = method == "standard"
+    trained = method in ("fast_ssm", "fast_pose_ssm")
+    path = self.batchFastModel if batch else self.singleFastModel
+    label = self.batchMethodHelp if batch else self.singleMethodHelp
+    path.visible = trained
+    label.visible = not standard
+    if not standard:
+      text = "Use a complete surface. "
+      if trained:
+        text += ("Start close to the atlas orientation. " if method == "fast_ssm"
+                 else "Search globally before fitting the atlas. ")
+        text += "Choose the matching fastssm.npz. It sets scaling and supplies the final local corrections."
+      else:
+        text += "Uses an existing SSM table and TPS without a trained local model."
+      label.setText(text + " Template optimization and surface projection are skipped.")
+    if batch:
+      self.skipOptBatchChk.visible = self.batchBackendLabel.visible = standard
+      self._enable_batch()
+    else:
+      for button in (self.subsampleButton, self.alignButton, self.displayMeshButton,
+                     self.CPDRegistrationButton, self.displayWarpedModelButton):
+        button.visible = standard
+      self.fastTransferButton.visible = not standard
+      self.subsampleInfo.clear()
+      self._enable_single()
+
+  def _transferParameters(self, batch=False):
+    parameters = self._optimization_parameters()
+    parameters["transferMethod"] = self._method(batch)
+    path = self.batchFastModel if batch else self.singleFastModel
+    parameters["fastSSMPath"] = path.currentPath
+    return parameters
+
+
   def setup(self):
     ScriptedLoadableModuleWidget.setup(self)
     tabsWidget = qt.QTabWidget(); self.layout.addWidget(tabsWidget)
@@ -502,11 +578,14 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     self.singlePrereqLabel = qt.QLabel("")
     self.singlePrereqLabel.setWordWrap(True)
     singleL.addRow(self.singlePrereqLabel)
+    self.singleMethod, self.singleMethodHelp, self.singleFastModel = self._addTransferOptions(singleL)
     self.sourceModelSelector            = self._make_selector(["vtkMRMLModelNode"]) ; singleL.addRow("Template model:", self.sourceModelSelector)
     self.sourceFiducialSelector         = self._make_selector(["vtkMRMLMarkupsFiducialNode"]) ; singleL.addRow("Template correspondences:", self.sourceFiducialSelector)
     self.sourceSparseFiducialSelector   = self._make_selector(["vtkMRMLMarkupsFiducialNode"]) ; singleL.addRow("Template landmarks:", self.sourceSparseFiducialSelector)
     self.targetModelSelector            = self._make_selector(["vtkMRMLModelNode"], select_new=True) ; singleL.addRow("Target model:", self.targetModelSelector)
     self.ssmTableSelector               = self._make_selector(["vtkMRMLTableNode"], attr_key="ssm_eigenvalues", attr_val=None, tooltip="If you have an SSM table loaded, select it here to use PCA-CPD.") ; singleL.addRow("SSM Data Table:", self.ssmTableSelector)
+    self.fastTransferButton = qt.QPushButton("Run fast landmark transfer")
+    singleL.addRow(self.fastTransferButton)
     self.subsampleButton=qt.QPushButton("1) Subsample source/target"); self.subsampleButton.enabled=False; singleL.addRow(self.subsampleButton)
     self.subsampleInfo=qt.QPlainTextEdit(); self.subsampleInfo.setPlaceholderText("Subsampling information"); self.subsampleInfo.setReadOnly(True); singleL.addRow(self.subsampleInfo)
     self.alignButton=qt.QPushButton("2) Run rigid alignment"); self.alignButton.enabled=False; singleL.addRow(self.alignButton)
@@ -522,6 +601,7 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     self.batchPrereqLabel = qt.QLabel("")
     self.batchPrereqLabel.setWordWrap(True)
     multiL.addRow(self.batchPrereqLabel)
+    self.batchMethod, self.batchMethodHelp, self.batchFastModel = self._addTransferOptions(multiL)
     self.sourceModelMultiSelector          = self._make_selector(["vtkMRMLModelNode"]) ; multiL.addRow("Source mesh:", self.sourceModelMultiSelector)
     self.sourceFiducialMultiSelector       = self._make_selector(["vtkMRMLMarkupsFiducialNode"]) ; multiL.addRow("Source correspondences:", self.sourceFiducialMultiSelector)
     self.sourceSparseFiducialMultiSelector = self._make_selector(["vtkMRMLMarkupsFiducialNode"]) ; multiL.addRow("Source landmarks:", self.sourceSparseFiducialMultiSelector)
@@ -559,6 +639,7 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     self.optimizationBackendCombo = qt.QComboBox()
     self.optimizationBackendCombo.addItem("FPFH + RANSAC (current)")
     self.optimizationBackendCombo.addItem("Pose-marginalized EM (experimental)")
+    self.optimizationBackendCombo.addItem("FastPoseEM (complete surfaces)")
     self.optimizationBackendCombo.setToolTip("Select the target-specific template initialization method. The current method remains the default.")
     optL.addRow("Optimization backend:", self.optimizationBackendCombo)
 
@@ -621,6 +702,13 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     self.sourceFiducialSelector.currentNodeChanged.connect(self.onSelect)
     self.sourceSparseFiducialSelector.currentNodeChanged.connect(self.onSelect)
     self.targetModelSelector.currentNodeChanged.connect(self.onSelect)
+    self.singleMethod.currentIndexChanged.connect(lambda *args: self._updateTransferOptions())
+    self.batchMethod.currentIndexChanged.connect(lambda *args: self._updateTransferOptions(True))
+    self.singleFastModel.currentPathChanged.connect(lambda *args: self._enable_single())
+    self.batchFastModel.currentPathChanged.connect(lambda *args: self._enable_batch())
+    self.fastTransferButton.clicked.connect(self.onFastTransfer)
+    self.ssmTableSelector.currentNodeChanged.connect(lambda *args: self._syncFastModel())
+    self.ssmTableMultiSelector.currentNodeChanged.connect(lambda *args: self._syncFastModel(True))
     self.ssmTableSelector.currentNodeChanged.connect(self.onSelect)
     self.subsampleButton.clicked.connect(self.onSubsampleButton)
     self.alignButton.clicked.connect(self.onAlignButton)
@@ -647,6 +735,9 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     self.optimizeButton.clicked.connect(self.onOptimize)
 
     self._autoSelectCanonicalSsmSet()
+    for batch in (False, True):
+      self._syncFastModel(batch)
+      self._updateTransferOptions(batch)
     self.onSelect(); self.onSelectMultiProcess(); self._enable_optimize(); self.parameterDictionary=self._read_params(); self._onOptimizationBackendChanged()
     self.layout.addStretch(1)
 
@@ -697,15 +788,19 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
 
   def enter(self):
     self._autoSelectCanonicalSsmSet()
+    self._syncFastModel()
+    self._syncFastModel(True)
     self.onSelect()
     self.onSelectMultiProcess()
     self._enable_optimize()
 
   def updateLayout(self, focusNode=None, keepOrientation=True, margin=1.15):
       lm = slicer.app.layoutManager()
+      if lm is None:
+          return
       if lm.layout != 9:
           lm.setLayout(9)
-      if focusNode is not None:
+      if focusNode is not None and lm.threeDWidget(0) is not None:
           self._focusOnNode(focusNode, keepOrientation=keepOrientation, margin=margin)
 
   def _enable_single(self):
@@ -713,6 +808,16 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
                  self.sourceFiducialSelector.currentNode(), self.sourceSparseFiducialSelector.currentNode()])
     self.subsampleButton.enabled = ready
     has_ssm = self.ssmTableSelector.currentNode() is not None
+    method = self._method()
+    if method != "standard":
+      trained = method != "fast_pose"
+      available = os.path.isfile(self.singleFastModel.currentPath or "") if trained else has_ssm
+      self.fastTransferButton.enabled = ready and available
+      if not available:
+        detail = "Select the matching fastssm.npz." if trained else "Select an SSM table."
+        setWorkflowStatus(self.singlePrereqLabel, "needs_input", detail)
+        return
+      has_ssm = True
     if not ready:
       setWorkflowStatus(self.singlePrereqLabel, "needs_input", "Select template model, correspondences, sparse landmarks, and target model.")
     elif not has_ssm:
@@ -722,13 +827,17 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
 
   def _enable_batch(self):
     needs_mesh_output = bool(self.saveWarpedMeshesBatchChk.checked)
+    trained = self._method(True) in ("fast_ssm", "fast_pose_ssm")
+    available = os.path.isfile(self.batchFastModel.currentPath or "") if trained else self.ssmTableMultiSelector.currentNode()
     ready = all([self.sourceModelMultiSelector.currentNode(), self.sourceFiducialMultiSelector.currentNode(),
-                 self.sourceSparseFiducialMultiSelector.currentNode(), self.ssmTableMultiSelector.currentNode(),
+                 self.sourceSparseFiducialMultiSelector.currentNode(), available,
                  self.targetModelMultiSelector.currentPath, self.landmarkOutputSelector.currentPath]) and (
                  (not needs_mesh_output) or bool(self.meshOutputSelector.currentPath))
-    self.applyLandmarkMultiButton.enabled = ready
+    self.applyLandmarkMultiButton.enabled = ready and not getattr(self, "_batchRunning", False)
     if ready:
       setWorkflowStatus(self.batchPrereqLabel, "ready", "Batch prerequisites are available.")
+    elif trained:
+      setWorkflowStatus(self.batchPrereqLabel, "needs_input", "Select template nodes, a matching fastssm.npz, target directory and output directories.")
     elif needs_mesh_output:
       setWorkflowStatus(self.batchPrereqLabel, "needs_input", "Select source nodes, SSM table, target directory, landmark output directory, and warped mesh output directory.")
     else:
@@ -829,6 +938,51 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     d=self.parameterDictionary; return 0.0 if d.get("skipProjection", True) else float(d.get("projectionFactor",1.0))/100.0
 
   # ----- Single alignment flow -----
+  def onFastTransfer(self):
+    if not self._ensure_dependencies():
+      return
+    logic = MorphoWeaveLandmarkTransferLogic()
+    target = self.targetModelSelector.currentNode()
+    sourceLM = self.sourceSparseFiducialSelector.currentNode()
+    targetName = target.GetName()
+    qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+    created = []
+    try:
+      prepared = logic.prepareFastTransfer(
+        self.ssmTableSelector.currentNode(), self.sourceFiducialSelector.currentNode(),
+        sourceLM, self._transferParameters())
+      predicted, dense, info = logic.runFastTransfer(prepared, target)
+      self.ensureCloneFolder(label=targetName)
+      for name, points, visible in (("Fitted correspondences", dense, False), ("Landmark predictions", predicted, True)):
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", f"{targetName} - {name}")
+        created.append(node)
+        node.CreateDefaultDisplayNodes()
+        node.SetAndObserveTransformNodeID(target.GetTransformNodeID())
+        node.SetAttribute("MorphoWeave.FastTransfer", json.dumps(info))
+        slicer.util.updateMarkupsControlPointsFromArray(node, points)
+        if visible:
+          logic.propagateLandmarkTypes(sourceLM, node)
+        node.SetLocked(True)
+        node.GetDisplayNode().SetVisibility(visible)
+        self._parentNode(node)
+      self.refinedLM = created[-1]
+      self._hideInputNodes()
+      if target.GetDisplayNode() is None:
+        target.CreateDefaultDisplayNodes()
+      target.GetDisplayNode().SetVisibility(True)
+      self.subsampleInfo.setPlainText(logic.fastSummary(info))
+      self.updateLayout(focusNode=target)
+    except Exception as exc:
+      for node in created:
+        slicer.mrmlScene.RemoveNode(node)
+      logging.exception("Fast landmark transfer failed")
+      slicer.util.errorDisplay(f"Fast landmark transfer failed. {exc}")
+      return
+    finally:
+      qt.QApplication.restoreOverrideCursor()
+    if info["review"]:
+      slicer.util.warningDisplay(f"Inspect {targetName} before using the landmarks. " + logic.fastSummary(info))
+
   def onSubsampleButton(self):
     if not self._ensure_dependencies():
       return
@@ -986,16 +1140,20 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
 
   def onResetButton(self):
     self.clearCloneFolder(); self._showInputNodes(True)
-    for btn in (self.subsampleButton, self.alignButton, self.displayMeshButton, self.CPDRegistrationButton, self.displayWarpedModelButton, self.applyLandmarkMultiButton): btn.enabled=False
+    for btn in (self.subsampleButton, self.alignButton, self.displayMeshButton, self.CPDRegistrationButton, self.displayWarpedModelButton): btn.enabled=False
     self.onSelect(); slicer.util.showStatusMessage("Reset complete: cleared previous runs", 2000)
     if hasattr(self, 'diagText'):
       self.diagText.setPlainText("No diagnostics yet.")
 
   # ----- Batch processing -----
   def onApplyLandmarkMulti(self):
+    if getattr(self, "_batchRunning", False):
+      return
     if not self._ensure_dependencies():
       return
     logic = MorphoWeaveLandmarkTransferLogic(); projectionFactor = self._proj_frac(); d=self.parameterDictionary
+    self._batchRunning = True
+    self.applyLandmarkMultiButton.enabled = False
     self._cancelBatch=False; self.batchProgress.setValue(0); self.batchCancelButton.enabled=True
     last_ui_pump = [0.0]
     last_status = [0.0]
@@ -1020,7 +1178,7 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
     qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
     result = None
     try:
-      batchParameters = self._optimization_parameters()
+      batchParameters = self._transferParameters(batch=True)
       saveWarpedMeshes = bool(self.saveWarpedMeshesBatchChk.checked)
       meshOutputDir = self.meshOutputSelector.currentPath if saveWarpedMeshes else ""
       smoothExportedMesh = bool(self.smoothExportedMeshesBatchChk.checked)
@@ -1047,6 +1205,8 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
       slicer.util.errorDisplay(f"Batch failed: {exc}")
     finally:
       qt.QApplication.restoreOverrideCursor(); self.batchCancelButton.enabled=False
+      self._batchRunning = False
+      self._enable_batch()
     if result is not None:
       if result["total"] and result["attempted"] == result["total"]:
         self.batchProgress.setValue(100)
@@ -1078,6 +1238,8 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
       parameters = self._optimization_parameters()
       backend = optimization_backend(parameters)
       prefix = "PoseEM" if backend == POSE_EM_BACKEND else "GridRANSAC"
+      if parameters.get("fastPoseEM"):
+          prefix = "FastPoseEM"
       tplModel = self.cloneNode(tplModelOrig, f"{prefix}_TemplateModel")
       tplCorr  = self.cloneNode(tplCorrOrig,  f"{prefix}_TemplateCorrespondences")
       tplLand  = self.cloneNode(tplLandOrig,  f"{prefix}_TemplateLandmarks") if tplLandOrig else None
@@ -1134,6 +1296,10 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
               f"evaluated/refined={info['hypotheses_evaluated']}/{info['hypotheses_refined']}, "
               f"parallel={'yes' if info['pose_parallel'] else 'no'})."
           )
+          if "fast_pose" in info:
+              self._log_opt(logic.fastSummary(info))
+              if info["fast_pose"]["review"]:
+                  slicer.util.warningDisplay("FastPoseEM could not resolve the pose. Inspect the template before use.")
           if info["effective_hypotheses"] >= 2.0:
               self._log_opt(
                 "[pose-em] Ambiguity warning: multiple pose hypotheses retain substantial support; inspect orientation before batch use."
@@ -1150,6 +1316,9 @@ class MorphoWeaveLandmarkTransferWidget(ScriptedLoadableModuleWidget):
       # Hand the optimized, template-frame shape to Single Run. The regular
       # scaling, rigid, and deformable stages remain unchanged for both
       # optimization backends.
+      if self._method() != "standard":
+          self._log_opt("Optimized template saved in the scene. Fast transfer keeps the original atlas inputs.")
+          return
       self.sourceModelSelector.setCurrentNode(tplModel)
       self.sourceFiducialSelector.setCurrentNode(tplCorr)
       if tplLand: self.sourceSparseFiducialSelector.setCurrentNode(tplLand)
@@ -1180,6 +1349,82 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
       message += f" {len(result['warnings'])} output warning(s)."
     return message
 
+  @staticmethod
+  def fastSummary(info):
+    parts = []
+    if "fast_pose" in info:
+      pose = info["fast_pose"]
+      parts.append(f"FastPoseEM selected {pose['selected']} after {pose['attempts']} attempt(s), gap {pose['best_gap']:.3f}")
+    if "final_spacing_ratio" in info:
+      starts = 7 if info["retried"] else 1
+      parts.append(f"FastSSM used {starts} start(s), gap {info['final_spacing_ratio']:.3f}, coefficient RMS {info['final_coefficient_rms']:.3f}")
+    return ". ".join(parts)
+
+  def prepareFastTransfer(self, tableNode, sourceCorrNode, sourceLMNode, parameters):
+    """Load and check a single atlas once, before processing any targets."""
+    method = parameters["transferMethod"]
+    if method not in ("fast_pose", "fast_ssm", "fast_pose_ssm"):
+      raise ValueError(f"Unknown transfer method {method!r}.")
+    if not np.isclose(float(parameters.get("targetCoverage", 1.0)), 1.0):
+      raise ValueError("Fast methods require complete surfaces. Use standard transfer for fragments.")
+    corr = np.array(slicer.util.arrayFromMarkupsControlPoints(sourceCorrNode), dtype=float, copy=True)
+    sparse = np.array(slicer.util.arrayFromMarkupsControlPoints(sourceLMNode), dtype=float, copy=True)
+    if method == "fast_pose":
+      data = self._get_ssm_base(tableNode)
+      mean, modes, eig = self._truncated_ssm(tableNode, parameters, ssmData=data)
+      if mean.shape != corr.shape:
+        raise ValueError("The selected template correspondence count differs from the SSM table.")
+      atlas, refiner = dict(Y=mean, modes=modes, eig=eig), None
+    else:
+      from Resources.Python.FastSSMTraining import load_model
+      path = parameters.get("fastSSMPath")
+      if not path and tableNode is not None:
+        path = tableNode.GetAttribute("MorphoWeave.FastSSMPath")
+      if not path or not os.path.isfile(path):
+        raise ValueError("Choose the fastssm.npz trained with this template in Atlas Builder.")
+      atlas, refiner = load_model(path, corr, sparse)
+      data = None
+    return dict(method=method, atlas=atlas, refiner=refiner, corr=corr, sparse=sparse,
+                ssm=data, parameters=dict(parameters))
+
+  def runFastTransfer(self, prepared, targetModelNode):
+    """Predict in target-local coordinates. Only the orientation passes from PoseEM to FastSSM."""
+    from Resources.Python.FastSSMTraining import sample_cloud
+    vertices = np.asarray(slicer.util.arrayFromModelPoints(targetModelNode), dtype=float)
+    cloud = sample_cloud(vertices)
+    atlas = prepared["atlas"]
+    parameters = prepared["parameters"]
+    method = prepared["method"]
+    with_scale = atlas.get("with_scale", not parameters.get("skipScaling", False))
+    diagnostics = dict(method=method, with_scale=with_scale, review=False)
+    rotation = None
+    if method in ("fast_pose", "fast_pose_ssm"):
+      pose = run_fast_pose_em_registration(
+        atlas["Y"], cloud, atlas["modes"], atlas["eig"], with_scale=with_scale,
+        parallel=bool(parameters.get("poseParallel", True)))
+      rotation = pose.rotation.T
+      diagnostics["fast_pose"] = pose.final_parameters["fast_pose"]
+    if method == "fast_pose":
+      matrix = pose.similarity_matrix()
+      dense = self.runDeformable(
+        tableNode=None, sourceLM=transform_points(atlas["Y"], matrix), scale=1.,
+        targetSLM=cloud, parameters=parameters, rigidMatrix=matrix, ssmData=prepared["ssm"])
+      predicted = self.warp_points_tps(
+        prepared["sparse"], prepared["corr"], dense, lam=float(parameters.get("tpsLambda", 0.)),
+        max_corr=int(parameters.get("tpsMaxCorr", 800)), seed=0)
+    else:
+      from Resources.Python.FastSSM import transfer
+      predicted, dense, info = transfer(
+        cloud, vertices, atlas, prepared["refiner"], atlas_scale=atlas["scale"] if with_scale else 1.,
+        pose_rotation=rotation, with_scale=with_scale)
+      diagnostics.update(info)
+    if diagnostics.get("fast_pose", {}).get("review"):
+      diagnostics["review"] = True
+    if (predicted.shape != prepared["sparse"].shape or dense.shape != prepared["corr"].shape
+        or not np.isfinite(predicted).all() or not np.isfinite(dense).all()):
+      raise ValueError("Invalid Fast transfer result. Check the model and surface.")
+    return predicted, dense, diagnostics
+
   def runLandmarkBatch(self, sourceModelNode, sourceCorrNode, sourceLMNode, targetModelDir, outputDir, skipScaling, projectionFactor, parameters, tableNode, saveWarpedMeshes=False, meshOutputDir="", smoothExportedMesh=False, progress_callback=None, status_callback=None, cancel_callback=None):
     """Return counts, successful output paths and per-target errors.
 
@@ -1188,28 +1433,33 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
     unprocessed is the number of targets never started. Successfully written
     files are retained and listed even if a later output for that target fails.
     """
-    needs_tiny3d = (not bool(parameters.get("featureFreeRigid", True))) or (
-      not bool(parameters.get("skipOptimization", True)) and not pose_em_enabled(parameters, skip_optimization=False))
+    fast = parameters.get("transferMethod", "standard") != "standard"
+    needs_tiny3d = not fast and (not bool(parameters.get("featureFreeRigid", True)) or (
+      not bool(parameters.get("skipOptimization", True)) and not pose_em_enabled(parameters, skip_optimization=False)))
     if needs_tiny3d:  # FPFH/RANSAC rigid stage or the legacy template optimizer
       import tiny3d as t3d
       t3d.utility.random.seed(int(42))
     parameters = dict(parameters)
     parameters["skipScaling"] = bool(skipScaling)
-    skipOpt = bool(parameters.get("skipOptimization", False))
+    skipOpt = fast or bool(parameters.get("skipOptimization", False))
     use_bih = bool(parameters.get("useBiharmonic", False))
     lam_bih = float(parameters.get("bih_lam", 1e4))
     lam_tps = float(parameters.get("tpsLambda", 0.0))
     max_corr = int(parameters.get("tpsMaxCorr", 800))
-    projection_enabled = bool(projectionFactor and projectionFactor > 0)
+    projection_enabled = not fast and bool(projectionFactor and projectionFactor > 0)
     need_final_mesh = bool(saveWarpedMeshes or projection_enabled)
     need_runtime_nodes = bool(need_final_mesh or use_bih)
     need_template_nodes = bool((not skipOpt) or need_runtime_nodes)
-    ssmData = self._get_ssm_base(tableNode) if tableNode is not None else None
+    ssmData = self._get_ssm_base(tableNode) if tableNode is not None and not fast else None
 
-    if tableNode is None: raise ValueError("Batch requires an SSM table.")
+    if tableNode is None and not fast: raise ValueError("Batch requires an SSM table.")
     if sourceModelNode is None: raise ValueError("Batch requires a template model.")
     if sourceCorrNode is None: raise ValueError("Batch requires template correspondences.")
     if sourceLMNode   is None: raise ValueError("Batch requires template landmarks.")
+    if fast:
+      prepared = self.prepareFastTransfer(tableNode, sourceCorrNode, sourceLMNode, parameters)
+    elif not skipOpt and parameters.get("fastPoseEM") and not np.isclose(parameters.get("targetCoverage", 1.), 1.):
+      raise ValueError("Use standard template optimization for incomplete targets.")
     os.makedirs(outputDir, exist_ok=True)
     if saveWarpedMeshes:
       if not meshOutputDir:
@@ -1267,146 +1517,158 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
           if tgt_node is None or tgt_node.GetPolyData() is None: raise RuntimeError(f"Failed to load: {tgt_path}")
           dn=tgt_node.GetDisplayNode();
           if dn: dn.SetVisibility(False)
-          tpl_model.SetAndObservePolyData(clone_polydata_points_only(tpl_model_orig))
-          corr_np = tpl_corr_orig.copy()
-          lm_np = tpl_lm_orig.copy()
-          if need_template_nodes:
-            with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
-            with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
-          pose_em = pose_em_enabled(parameters, skip_optimization=skipOpt)
-          if not skipOpt:
-            if pose_em:
-              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-              if status_callback: status_callback(f"[{i+1}/{total}] Pose EM template-shape optimization…")
-              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-              pose_result = self.initialize_template_pose_em(
-                tableNode, tpl_model, tpl_corr, tpl_lm, tgt_node,
-                parameters=parameters,
-                ssmData=ssmData,
-              )
-              corr_np = slicer.util.arrayFromMarkupsControlPoints(tpl_corr).astype(np.float32, copy=True)
-              lm_np   = slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32, copy=True)
-              pose_info = self.last_opt_info or {}
-              pose_entry = {
-                "target": fname,
-                "score": float(pose_result.score),
-                "score_margin": (
-                  float(pose_result.score_margin)
-                  if np.isfinite(pose_result.score_margin) else None
-                ),
-                "posterior_entropy": float(pose_result.posterior_entropy),
-                "effective_hypotheses": float(pose_result.effective_hypotheses),
-                "hypotheses_evaluated": int(pose_result.hypotheses_evaluated),
-                "hypotheses_refined": int(pose_result.hypotheses_refined),
-                "coefficient_norm": float(np.linalg.norm(pose_result.coefficients)),
-                "registration_scale": float(pose_result.scale),
-                "registration_size_ratio": float(pose_info.get("size_ratio", np.nan)),
-                "pose_parallel": bool(pose_info.get("pose_parallel", True)),
-              }
-              if status_callback:
-                status_callback(
-                  f"[{i+1}/{total}] Pose EM selected template shape; continuing with standard rigid alignment "
-                  f"(margin={pose_result.score_margin:.3g}, effective poses={pose_result.effective_hypotheses:.2f})"
+          if fast:
+            if status_callback: status_callback(f"[{i+1}/{total}] Fast landmark transfer…")
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            pred_np, dense, pose_entry = self.runFastTransfer(prepared, tgt_node)
+            pose_entry["target"] = fname
+            if saveWarpedMeshes:
+              tpl_model.SetAndObservePolyData(clone_polydata_points_only(tpl_model_orig))
+              self.warp_model_tps(tpl_model, prepared["corr"], dense, lam=lam_tps, max_corr=max_corr, seed=0)
+          else:
+            tpl_model.SetAndObservePolyData(clone_polydata_points_only(tpl_model_orig))
+            corr_np = tpl_corr_orig.copy()
+            lm_np = tpl_lm_orig.copy()
+            if need_template_nodes:
+              with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
+              with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
+            pose_em = pose_em_enabled(parameters, skip_optimization=skipOpt)
+            if not skipOpt:
+              if pose_em:
+                if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+                if status_callback: status_callback(f"[{i+1}/{total}] Pose EM template-shape optimization…")
+                if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+                pose_result = self.initialize_template_pose_em(
+                  tableNode, tpl_model, tpl_corr, tpl_lm, tgt_node,
+                  parameters=parameters,
+                  ssmData=ssmData,
                 )
-            else:
-              if status_callback: status_callback(f"[{i+1}/{total}] Optimize (SSM+RANSAC)…")
-              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-              k = int(parameters.get("opt_pcGridSteps", 4))
-              rper = int(parameters.get("opt_ransac_per_cand", 300000))
-              _b,_T=self.initialize_template(tableNode, tpl_model, tpl_corr, tpl_lm, tgt_node, parameters=parameters, k=k, span=3.0, optimizer="powell", max_evals=240, eval_ransac_iters=int(0.2 * rper), final_ransac_iters=rper, seed=0, ssmData=ssmData)
-              corr_np = slicer.util.arrayFromMarkupsControlPoints(tpl_corr).astype(np.float32, copy=True)
-              lm_np   = slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32, copy=True)
-          else:
-            if status_callback: status_callback(f"[{i+1}/{total}] Skip optimization")
-
-          # Both template optimizers return a shape in the template/SSM frame.
-          # Preserve the established downstream contract: scale, rigidly align,
-          # and run PCA-CPD regardless of which optimizer selected the shape.
-          b_src=np.array(tpl_model.GetPolyData().GetBounds()).reshape(3,2); b_tgt=np.array(tgt_node.GetPolyData().GetBounds()).reshape(3,2)
-          size_src=np.linalg.norm(b_src[:,1]-b_src[:,0]); size_tgt=np.linalg.norm(b_tgt[:,1]-b_tgt[:,0])
-          cov=float(parameters.get("targetCoverage",1.0))
-          cov=float(np.clip(cov, 1e-3, 1.0))
-          if not skipScaling:
-            s=((size_tgt/cov)/size_src) if size_src>0 else 1.0
-            T_scale=np.eye(4, dtype=np.float32); T_scale[:3,:3]*=s
-            tpl_model.SetAndObservePolyData(_apply_pd_transform(tpl_model.GetPolyData(), T_scale))
-            Ms=T_scale
-          else:
-            s=1.0
-            Ms=np.eye(4, dtype=np.float32)
-          corr_np=_apply_M_to_np(corr_np, Ms)
-          lm_np  =_apply_M_to_np(lm_np,   Ms)
-          if need_runtime_nodes:
-            with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
-            with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          robust_deformed = None
-          if bool(parameters.get("featureFreeRigid", True)):
-            # SSM-only global search shared with Shape Completion (no FPFH/RANSAC/tiny3d).
-            if status_callback: status_callback(f"[{i+1}/{total}] SSM global pose search…")
-            target_points = self.subsampleTargetPoints(tgt_node, parameters)
-            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-            M_icp = self.estimateRigidSSM(corr_np, target_points, ssmData, parameters, scale=s)
-          else:
-            if status_callback: status_callback(f"[{i+1}/{total}] Subsample & features…")
-            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-            _src_pc,_tgt_pc,src_down,tgt_down,src_fpfh,tgt_fpfh,voxel=self.runSubsample(tpl_model, tgt_node, skipScaling, parameters)
-            target_points = np.asarray(tgt_down.points)
-            if status_callback: status_callback(f"[{i+1}/{total}] RANSAC+ICP rigid…")
-            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-            M_icp=_mat4(self.estimateTransform(src_down, tgt_down, src_fpfh, tgt_fpfh, voxel, parameters))
-          if (not bool(parameters.get("featureFreeRigid", True))) and bool(parameters.get("rigidSearch", True)):
-            if status_callback: status_callback(f"[{i+1}/{total}] Robust rigid selection (RANSAC vs pose EM)…")
-            M_icp, robust_deformed, _label = self.estimateRigidRobust(
-              corr_np, M_icp, target_points, ssmData, parameters, scale=s)
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          if need_final_mesh or use_bih:
-            tpl_model.SetAndObservePolyData(_apply_pd_transform(tpl_model.GetPolyData(), M_icp))
-          corr_np=_apply_M_to_np(corr_np, M_icp); lm_np=_apply_M_to_np(lm_np, M_icp)
-          if need_runtime_nodes:
-            with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
-            with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          if status_callback: status_callback(f"[{i+1}/{total}] PCA-CPD deformable…")
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          aligned_corr=corr_np
-          if robust_deformed is not None:
-            deformed_corr=robust_deformed
-          else:
-            deformed_corr=self.runDeformable(tableNode=tableNode, sourceLM=aligned_corr, scale=s, targetSLM=target_points, parameters=parameters, rigidMatrix=M_icp, ssmData=ssmData)
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          pred_np = None
-          if use_bih:
-              try:
-                  V0, V1, F = self.warp_model_biharmonic(
-                      modelNode=tpl_model,
-                      src_corr=aligned_corr,
-                      dst_corr=deformed_corr,
-                      lam=lam_bih
+                corr_np = slicer.util.arrayFromMarkupsControlPoints(tpl_corr).astype(np.float32, copy=True)
+                lm_np   = slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32, copy=True)
+                pose_info = self.last_opt_info or {}
+                pose_entry = {
+                  "target": fname,
+                  "score": float(pose_result.score),
+                  "score_margin": (
+                    float(pose_result.score_margin)
+                    if np.isfinite(pose_result.score_margin) else None
+                  ),
+                  "posterior_entropy": float(pose_result.posterior_entropy),
+                  "effective_hypotheses": float(pose_result.effective_hypotheses),
+                  "hypotheses_evaluated": int(pose_result.hypotheses_evaluated),
+                  "hypotheses_refined": int(pose_result.hypotheses_refined),
+                  "coefficient_norm": float(np.linalg.norm(pose_result.coefficients)),
+                  "registration_scale": float(pose_result.scale),
+                  "registration_size_ratio": float(pose_info.get("size_ratio", np.nan)),
+                  "pose_parallel": bool(pose_info.get("pose_parallel", True)),
+                }
+                if "fast_pose" in pose_info:
+                  pose_entry["fast_pose"] = pose_info["fast_pose"]
+                  pose_entry["review"] = pose_info["fast_pose"]["review"]
+                if status_callback:
+                  status_callback(
+                    f"[{i+1}/{total}] Pose EM selected template shape; continuing with standard rigid alignment "
+                    f"(margin={pose_result.score_margin:.3g}, effective poses={pose_result.effective_hypotheses:.2f})"
                   )
-                  if tpl_lm is not None:
-                      self.warp_markups_barycentric(tpl_lm, V0, V1, F)
-              except Exception as e:
-                  logging.warning(f"[batch] Biharmonic failed; falling back to TPS. Reason: {e}")
-                  if need_final_mesh:
-                    self.warp_model_tps(tpl_model, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0, landmarksNode=tpl_lm)
-                  else:
-                    pred_np = self.warp_points_tps(lm_np, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0).astype(np.float32, copy=False)
-          elif need_final_mesh:
-              self.warp_model_tps(tpl_model, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0, landmarksNode=tpl_lm)
-          else:
-              pred_np = self.warp_points_tps(lm_np, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0).astype(np.float32, copy=False)
+              else:
+                if status_callback: status_callback(f"[{i+1}/{total}] Optimize (SSM+RANSAC)…")
+                if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+                k = int(parameters.get("opt_pcGridSteps", 4))
+                rper = int(parameters.get("opt_ransac_per_cand", 300000))
+                _b,_T=self.initialize_template(tableNode, tpl_model, tpl_corr, tpl_lm, tgt_node, parameters=parameters, k=k, span=3.0, optimizer="powell", max_evals=240, eval_ransac_iters=int(0.2 * rper), final_ransac_iters=rper, seed=0, ssmData=ssmData)
+                corr_np = slicer.util.arrayFromMarkupsControlPoints(tpl_corr).astype(np.float32, copy=True)
+                lm_np   = slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32, copy=True)
+            else:
+              if status_callback: status_callback(f"[{i+1}/{total}] Skip optimization")
 
-          if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-          if projection_enabled:
-            if status_callback: status_callback(f"[{i+1}/{total}] Project to surface…")
+            # Both template optimizers return a shape in the template/SSM frame.
+            # Preserve the established downstream contract: scale, rigidly align,
+            # and run PCA-CPD regardless of which optimizer selected the shape.
+            b_src=np.array(tpl_model.GetPolyData().GetBounds()).reshape(3,2); b_tgt=np.array(tgt_node.GetPolyData().GetBounds()).reshape(3,2)
+            size_src=np.linalg.norm(b_src[:,1]-b_src[:,0]); size_tgt=np.linalg.norm(b_tgt[:,1]-b_tgt[:,0])
+            cov=float(parameters.get("targetCoverage",1.0))
+            cov=float(np.clip(cov, 1e-3, 1.0))
+            if not skipScaling:
+              s=((size_tgt/cov)/size_src) if size_src>0 else 1.0
+              T_scale=np.eye(4, dtype=np.float32); T_scale[:3,:3]*=s
+              tpl_model.SetAndObservePolyData(_apply_pd_transform(tpl_model.GetPolyData(), T_scale))
+              Ms=T_scale
+            else:
+              s=1.0
+              Ms=np.eye(4, dtype=np.float32)
+            corr_np=_apply_M_to_np(corr_np, Ms)
+            lm_np  =_apply_M_to_np(lm_np,   Ms)
+            if need_runtime_nodes:
+              with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
+              with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
             if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
-            pred_node=self.runPointProjection(tpl_model, tgt_node, tpl_lm, projectionFactor)
-            self.propagateLandmarkTypes(sourceLMNode, pred_node)
-            pred_np=slicer.util.arrayFromMarkupsControlPoints(pred_node).astype(np.float32,copy=False)
-          elif pred_np is None:
-            self.propagateLandmarkTypes(sourceLMNode, tpl_lm)
-            pred_np=slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32,copy=False)
+            robust_deformed = None
+            if bool(parameters.get("featureFreeRigid", True)):
+              # SSM-only global search shared with Shape Completion (no FPFH/RANSAC/tiny3d).
+              if status_callback: status_callback(f"[{i+1}/{total}] SSM global pose search…")
+              target_points = self.subsampleTargetPoints(tgt_node, parameters)
+              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+              M_icp = self.estimateRigidSSM(corr_np, target_points, ssmData, parameters, scale=s)
+            else:
+              if status_callback: status_callback(f"[{i+1}/{total}] Subsample & features…")
+              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+              _src_pc,_tgt_pc,src_down,tgt_down,src_fpfh,tgt_fpfh,voxel=self.runSubsample(tpl_model, tgt_node, skipScaling, parameters)
+              target_points = np.asarray(tgt_down.points)
+              if status_callback: status_callback(f"[{i+1}/{total}] RANSAC+ICP rigid…")
+              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+              M_icp=_mat4(self.estimateTransform(src_down, tgt_down, src_fpfh, tgt_fpfh, voxel, parameters))
+            if (not bool(parameters.get("featureFreeRigid", True))) and bool(parameters.get("rigidSearch", True)):
+              if status_callback: status_callback(f"[{i+1}/{total}] Robust rigid selection (RANSAC vs pose EM)…")
+              M_icp, robust_deformed, _label = self.estimateRigidRobust(
+                corr_np, M_icp, target_points, ssmData, parameters, scale=s)
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            if need_final_mesh or use_bih:
+              tpl_model.SetAndObservePolyData(_apply_pd_transform(tpl_model.GetPolyData(), M_icp))
+            corr_np=_apply_M_to_np(corr_np, M_icp); lm_np=_apply_M_to_np(lm_np, M_icp)
+            if need_runtime_nodes:
+              with slicer.util.NodeModify(tpl_corr): slicer.util.updateMarkupsControlPointsFromArray(tpl_corr, corr_np)
+              with slicer.util.NodeModify(tpl_lm):   slicer.util.updateMarkupsControlPointsFromArray(tpl_lm,   lm_np)
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            if status_callback: status_callback(f"[{i+1}/{total}] PCA-CPD deformable…")
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            aligned_corr=corr_np
+            if robust_deformed is not None:
+              deformed_corr=robust_deformed
+            else:
+              deformed_corr=self.runDeformable(tableNode=tableNode, sourceLM=aligned_corr, scale=s, targetSLM=target_points, parameters=parameters, rigidMatrix=M_icp, ssmData=ssmData)
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            pred_np = None
+            if use_bih:
+                try:
+                    V0, V1, F = self.warp_model_biharmonic(
+                        modelNode=tpl_model,
+                        src_corr=aligned_corr,
+                        dst_corr=deformed_corr,
+                        lam=lam_bih
+                    )
+                    if tpl_lm is not None:
+                        self.warp_markups_barycentric(tpl_lm, V0, V1, F)
+                except Exception as e:
+                    logging.warning(f"[batch] Biharmonic failed; falling back to TPS. Reason: {e}")
+                    if need_final_mesh:
+                      self.warp_model_tps(tpl_model, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0, landmarksNode=tpl_lm)
+                    else:
+                      pred_np = self.warp_points_tps(lm_np, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0).astype(np.float32, copy=False)
+            elif need_final_mesh:
+                self.warp_model_tps(tpl_model, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0, landmarksNode=tpl_lm)
+            else:
+                pred_np = self.warp_points_tps(lm_np, aligned_corr, deformed_corr, lam=lam_tps, max_corr=max_corr, seed=0).astype(np.float32, copy=False)
+
+            if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+            if projection_enabled:
+              if status_callback: status_callback(f"[{i+1}/{total}] Project to surface…")
+              if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
+              pred_node=self.runPointProjection(tpl_model, tgt_node, tpl_lm, projectionFactor)
+              self.propagateLandmarkTypes(sourceLMNode, pred_node)
+              pred_np=slicer.util.arrayFromMarkupsControlPoints(pred_node).astype(np.float32,copy=False)
+            elif pred_np is None:
+              self.propagateLandmarkTypes(sourceLMNode, tpl_lm)
+              pred_np=slicer.util.arrayFromMarkupsControlPoints(tpl_lm).astype(np.float32,copy=False)
           if cancel_callback and cancel_callback(): raise KeyboardInterrupt("Cancel requested")
           root=os.path.splitext(fname)[0]
           if saveWarpedMeshes:
@@ -1434,6 +1696,8 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
           if pose_entry is not None:
             pose_entry["landmarks"] = os.path.basename(out_path)
             pose_diagnostics.append(pose_entry)
+            if pose_entry.get("review"):
+              result["warnings"].append(f"{fname} needs review. {self.fastSummary(pose_entry)}")
         except KeyboardInterrupt:
           result["cancelled"] = True
           result["cancelled_count"] += 1
@@ -1459,13 +1723,13 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
       logging.exception("Batch crashed.")
     finally:
       if pose_diagnostics:
-        diagnostics_path = os.path.join(outputDir, "pose_em_diagnostics.json")
+        diagnostics_path = os.path.join(outputDir, "fast_transfer_diagnostics.json" if fast else "pose_em_diagnostics.json")
         try:
           with open(diagnostics_path, "w", encoding="utf-8") as stream:
             json.dump(pose_diagnostics, stream, indent=2, sort_keys=True)
         except Exception as exc:
-          result["warnings"].append(f"Could not save pose-EM diagnostics: {diagnostics_path}: {exc}")
-          logging.exception(f"Could not save pose-EM diagnostics: {diagnostics_path}")
+          result["warnings"].append(f"Could not save registration diagnostics: {diagnostics_path}: {exc}")
+          logging.exception(f"Could not save registration diagnostics: {diagnostics_path}")
       for n in (tpl_model, tpl_corr, tpl_lm, save_scratch):
         if n:
           try: scene.RemoveNode(n)
@@ -1545,16 +1809,15 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
     if not complete and not skip_scaling:
       source_scale = coverage_prescale(mean, target, coverage)
 
-    settings = PoseEMSettings.from_mapping(parameters)
-    result = run_pose_em_registration(
-      mean,
-      target,
-      modes,
-      eig,
-      settings,
-      with_scale=with_scale,
-      source_scale=source_scale,
-    )
+    if parameters.get("fastPoseEM"):
+      if not complete:
+        raise ValueError("FastPoseEM requires a complete target. Choose standard Pose EM for fragments.")
+      result = run_fast_pose_em_registration(
+        mean, target, modes, eig, with_scale=with_scale, parallel=bool(parameters.get("poseParallel", True)))
+    else:
+      result = run_pose_em_registration(
+        mean, target, modes, eig, PoseEMSettings.from_mapping(parameters),
+        with_scale=with_scale, source_scale=source_scale)
     points = result.points
     target_diag = float(np.linalg.norm(np.ptp(target, axis=0)))
     registered_diag = float(np.linalg.norm(np.ptp(points, axis=0)))
@@ -1631,6 +1894,8 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
         max(np.linalg.norm(np.ptp(target, axis=0)), np.finfo(float).eps)
       ),
     }
+    if "fast_pose" in result.final_parameters:
+      self.last_opt_info["fast_pose"] = result.final_parameters["fast_pose"]
     return result
 
   def smoothPolyData(self, polyData, iterations=8, passBand=0.1):
@@ -1720,7 +1985,7 @@ class MorphoWeaveLandmarkTransferLogic(ScriptedLoadableModuleLogic):
           outlier_weight=outlier_w,
           tolerance=float(parameters.get("tolerance", 1e-6)),
           max_iterations=int(parameters.get("max_iterations", 250)),
-          with_scale=is_complete,
+          with_scale=is_complete and not (parameters.get("transferMethod") == "fast_pose" and parameters.get("skipScaling")),
           normalize=True,
           optimize_similarity=True,
           k=sparse_k,

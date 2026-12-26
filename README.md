@@ -69,6 +69,8 @@ Constructs an anatomical atlas from folders of surface models and corresponding 
 
 Enable **Save SSM to Model Library** to ingest successful atlas outputs directly into the configured library. Enter a safe model name; Atlas Builder displays the destination from `MorphoWeaveModelLibrary/databasePath` (by default `Documents/MorphoWeaveModels`) and asks before writing to an existing entry. Auto-save runs only after dense correspondence export succeeds.
 
+For complete surfaces, enable **Train revised FastSSM for landmark transfer** to fit local landmark corrections from paired training specimens. Atlas Builder saves `atlas/fastssm.npz` and includes it in the Model Library entry when auto-save is enabled. See the [FastPoseEM and FastSSM guide](Docs/FastTransfer.md).
+
 **Keep aligned models and landmarks** is enabled by default. Disable it when only the atlas and population correspondences are needed; MorphoWeave still creates the aligned derivatives in a temporary workspace for processing and removes them afterward. Original input meshes and landmarks are never copied or modified.
 
 Atlas Builder was originally adapted from the Dense Correspondence Landmarking (DeCAL) workflow in [SlicerDenseCorrespondenceAnalysis](https://github.com/SlicerMorph/SlicerDenseCorrespondenceAnalysis), developed by the SlicerMorph project. It substantially restructures and extends that workflow for MorphoWeave, including more robust model-landmark pairing, coordinate-system validation, mesh-quality safeguards, revised atlas construction, optional biharmonic deformation with TPS fallback, index-stable dense correspondence export, and direct integration with the Model Library and Landmark Transfer modules. See [Atlas Builder attribution and lineage](MorphoWeaveAtlasBuilder/README.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
@@ -93,12 +95,15 @@ Builds and stores a PCA statistical shape model from dense population correspond
 
 ### Landmark Transfer
 
-Transfers template landmarks to target surface models in single or batch mode. The registration pipeline combines point-cloud subsampling, FPFH features, RANSAC and ICP rigid alignment, PCA-guided Coherent Point Drift, optional fine deformation, and optional surface projection.
+**Single Run** and **Batch** default to the existing standard transfer workflow. For complete surfaces, the **Transfer method** menu also offers three [fast transfer options](Docs/FastTransfer.md).
 
-Landmark Transfer also provides two target-specific template-optimization backends:
+| Method | Use when |
+| --- | --- |
+| FastPoseEM + SSM-CPD + TPS | You have an existing SSM and need global pose recovery. |
+| Revised FastSSM | Targets are roughly oriented and the atlas has a trained local model. |
+| FastPoseEM + revised FastSSM | Target orientation is unknown and the atlas has a trained local model. |
 
-- **FPFH + RANSAC**, the default feature-based SSM search; and
-- **Pose-marginalized EM**, an experimental initializer that evaluates global pose hypotheses while jointly refining SSM shape and similarity pose.
+The separate **Template Optimization** tab offers FPFH + RANSAC (default), pose-marginalized EM and FastPoseEM. These select a template shape for standard registration. For direct global alignment, select a FastPoseEM option under **Transfer method**.
 
 When a canonical Model Library quartet is loaded (`ssm_data_<name>`, `<name>_template`, `<name>_template_correspondences`, and `<name>_template_sparse_landmarks`), Landmark Transfer fills only empty template and SSM selectors with the most recently loaded complete, point-count-compatible set. Manual selections and target-model selectors are left unchanged. Optimization-backend settings, **Rigid registration**, and **Deformation backend** start collapsed and expand only when requested.
 

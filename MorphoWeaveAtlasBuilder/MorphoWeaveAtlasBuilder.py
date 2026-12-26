@@ -164,6 +164,13 @@ class MorphoWeaveAtlasBuilderWidget(ScriptedLoadableModuleWidget):
     reqLay.addRow("Model directory:", self.modelDir)
     reqLay.addRow("Landmark directory:", self.lmDir)
     reqLay.addRow("Output directory:", self.outDir)
+    self.trainFastSSM = qt.QCheckBox("Train revised FastSSM for landmark transfer")
+    self.trainFastSSM.setChecked(False)
+    self.trainFastSSM.setToolTip(
+      "Fit local corrections using at least three complete, paired training surfaces with "
+      "consistent landmark order. Adds a held-out registration per specimen and writes atlas/fastssm.npz."
+    )
+    reqLay.addRow(self.trainFastSSM)
 
     self.librarySaveBox = ctk.ctkCollapsibleButton()
     self.librarySaveBox.text = "Optional Model Library Save"
@@ -375,9 +382,30 @@ class MorphoWeaveAtlasBuilderWidget(ScriptedLoadableModuleWidget):
       p = os.path.join(alignedBase, k); os.makedirs(p, exist_ok=True); d[k] = p
     return d
 
+  def _ensureFastSSMDependency(self):
+    import importlib
+    import slicer.packaging
+    import sys
+
+    backend = sys.modules.get("rustcpd")
+    if backend is None:
+      slicer.packaging.pip_ensure(["rustcpd==4.0.0"], prompt_install=True, requester="AtlasBuilder FastSSM")
+      importlib.invalidate_caches()
+      backend = importlib.import_module("rustcpd")
+    if getattr(backend, "__version__", None) != "4.0.0":
+      raise RuntimeError("FastSSM requires rustcpd==4.0.0. Restart Slicer before updating the loaded version.")
+
   def _onRun(self):
     logic = self.logic
     saveToLibrary = self.saveToLibraryCheck.isChecked()
+    trainFastSSM = bool(getattr(self, "trainFastSSM", None) and self.trainFastSSM.isChecked())
+    if trainFastSSM:
+      try:
+        logic.checkTrainingPairs(self.modelDir.currentPath, self.lmDir.currentPath)
+        self._ensureFastSSMDependency()
+      except Exception as error:
+        self._status(f"FastSSM training could not start. {error}")
+        return
     if saveToLibrary:
       self._refreshLibraryPath()
       if not logic.isSafeLibraryName(self._libraryName()):
@@ -451,8 +479,12 @@ class MorphoWeaveAtlasBuilderWidget(ScriptedLoadableModuleWidget):
           warp_method=method,
           allow_fallback=allowFallback,
           expected_specimens=aligned_keys,
+          trainFastSSM=trainFastSSM,
+          with_scale=useSimilarity,
           progress=lambda msg: self._status(msg)
         )
+        if trainFastSSM:
+          F["fastSSM"] = os.path.join(F["atlas"], "fastssm.npz")
       except Exception as e:
         dense_ok = False
         dense_error = str(e)
@@ -462,6 +494,8 @@ class MorphoWeaveAtlasBuilderWidget(ScriptedLoadableModuleWidget):
         library_ok = self._saveSsmToLibrary(F)
       if dense_ok:
         retainedFolders = ["atlas/", "population_correspondences/"]
+        if trainFastSSM:
+          retainedFolders.append("atlas/fastssm.npz")
         if keepAlignedOutputs:
           retainedFolders.extend(["alignedModels/", "alignedLMs/"])
         library_note = ""
@@ -503,6 +537,7 @@ class MorphoWeaveAtlasBuilderWidget(ScriptedLoadableModuleWidget):
         templateLandmarksPath=os.path.join(F["atlas"], "atlas_dense_correspondences.mrk.json"),
         sparseLandmarksPath=os.path.join(F["atlas"], "atlas_sparse_landmarks.mrk.json"),
         populationDir=F["population_correspondences"],
+        fastSSMPath=F.get("fastSSM"),
         progress_callback=progress,
       )
       self._status(message)
@@ -625,6 +660,19 @@ class MorphoWeaveAtlasBuilderLogic(ScriptedLoadableModuleLogic):
       fl=f.lower()
       if fl.endswith(tuple(ok_exts)): out[self._key_no_ext(f).lower()] = os.path.join(d,f)
     return out
+
+  def checkTrainingPairs(self, modelsDir, lmsDir):
+    def keys(directory, extensions):
+      names = [self._key_no_ext(f).lower() for f in os.listdir(directory) if f.lower().endswith(extensions)]
+      if len(names) != len(set(names)):
+        raise ValueError(f"Duplicate specimen names in {directory}.")
+      return set(names)
+    models = keys(modelsDir, ('.ply', '.stl', '.vtp', '.vtk', '.obj'))
+    landmarks = keys(lmsDir, ('.mrk.json', '.fcsv', '.json'))
+    if models != landmarks:
+      raise ValueError("Unpaired models or landmark files for " + ", ".join(sorted(models ^ landmarks)[:5]))
+    if len(models) < 3:
+      raise ValueError("Provide at least three matched specimens.")
 
   def _load_clean_model_polydata(self, modelPath, *, normals=False):
     mnode = slicer.util.loadModel(modelPath)
@@ -1169,7 +1217,8 @@ class MorphoWeaveAtlasBuilderLogic(ScriptedLoadableModuleLogic):
                      alignedModelsDir, alignedLMsDir,
                      denseDir, atlasDir,
                      targetPointCount,
-                     *, warp_method="tps", allow_fallback=True, progress=None, expected_specimens=None):
+                     *, warp_method="tps", allow_fallback=True, progress=None, expected_specimens=None,
+                     trainFastSSM=False, with_scale=True):
     self._harden_if_parented(atlasModelNode)
     self._harden_if_parented(atlasLMNode)
     self.maybeWarnDense(atlasModelNode.GetPolyData(), label="atlas")
@@ -1228,6 +1277,22 @@ class MorphoWeaveAtlasBuilderLogic(ScriptedLoadableModuleLogic):
         slicer.util.updateMarkupsControlPointsFromArray(scratch, atlas_tpl)
       self._save_node_checked(scratch, os.path.join(atlasDir, "atlas_dense_correspondences.mrk.json"))
       if progress: progress("Saved template points to atlas/atlas_dense_correspondences.mrk.json")
+      if trainFastSSM:
+        from MorphoWeaveModelLibrary import MorphoWeaveModelLibraryLogic
+        from Resources.Python.FastSSMTraining import train_model
+
+        del mesh_locators
+        def arrays(blocks):
+          return [vtk_np.vtk_to_numpy(blocks.GetBlock(i).GetPoints().GetData()) for i in range(len(names))]
+
+        try:
+          train_model(
+            os.path.join(atlasDir, "fastssm.npz"), arrays(models), pts_list, arrays(lms),
+            atlas_tpl, vtk_np.vtk_to_numpy(baseLM_pts.GetData()), MorphoWeaveModelLibraryLogic.build_ssm,
+            with_scale=with_scale, progress=progress,
+          )
+        except Exception as error:
+          raise RuntimeError(f"FastSSM training failed. {error}") from error
     finally:
       if scratch:
         slicer.mrmlScene.RemoveNode(scratch)

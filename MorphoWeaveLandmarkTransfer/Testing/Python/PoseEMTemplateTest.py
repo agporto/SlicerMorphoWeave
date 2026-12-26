@@ -42,6 +42,7 @@ from Resources.Python.PoseEMTemplate import (
     coverage_prescale,
     optimization_backend,
     pose_em_enabled,
+    run_fast_pose_em_registration,
     run_pose_em_registration,
     similarity_matrix,
     ssm_sample,
@@ -120,7 +121,7 @@ class PoseEMTemplateUnitTest(unittest.TestCase):
     def test_dependency_setup_runs_only_when_a_workflow_starts(self):
         source = (MODULE_DIR / "MorphoWeaveLandmarkTransfer.py").read_text(encoding="utf-8")
         self.assertNotIn("QTimer.singleShot(0, self._ensure_dependencies)", source)
-        for handler in ("onSubsampleButton", "onApplyLandmarkMulti", "onOptimize"):
+        for handler in ("onSubsampleButton", "onFastTransfer", "onApplyLandmarkMulti", "onOptimize"):
             body = source.split(f"  def {handler}(", 1)[1].split("\n  def ", 1)[0]
             self.assertIn("if not self._ensure_dependencies():", body)
 
@@ -408,7 +409,93 @@ class PoseEMTemplateUnitTest(unittest.TestCase):
         np.testing.assert_allclose(result.points.mean(0), target.mean(0), atol=1e-12)
 
 
+class FastPoseEMTest(unittest.TestCase):
+    mean = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    modes = np.zeros((3, 3, 1))
+
+    def search(self, gaps):
+        target = 2.0 * self.mean + [20., -30., 10.]
+        initialize = _initializer([0.], np.eye(3), 1., np.zeros(3))
+        offsets = iter(gaps)
+
+        def next_fit(*args, **kwargs):
+            fit = initialize(*args, **kwargs)
+            fit.translation = np.array([[0., 0., 2.0 * next(offsets)]])
+            return fit
+
+        fit = run_fast_pose_em_registration(
+            self.mean, target, self.modes, np.ones(1), with_scale=False,
+            source_scale=2.0, parallel=False, initializer=next_fit,
+        )
+        self.assertAlmostEqual(fit.scale, 2.0)
+        np.testing.assert_allclose(transform_points(self.mean, fit.similarity_matrix()), fit.points)
+        for call in initialize.calls:
+            self.assertFalse(call["parallel"])
+            self.assertFalse(call["with_scale"])
+        return fit, initialize.calls
+
+    def test_fast_first_pass_stops_at_one_target_spacing(self):
+        fit, calls = self.search([1.0])
+        self.assertEqual(calls, [dict(PoseEMSettings(
+            coarse_source_count=160, coarse_target_count=160, coarse_screen_iterations=3,
+            coarse_survivor_count=32, refine_count=4, refine_source_count=256,
+            refine_target_count=400, refine_iterations=20, parallel=False,
+        ).initializer_kwargs(), with_scale=False)])
+        self.assertEqual(fit.final_parameters["fast_pose"], {
+            "attempts": 1, "gaps": (1.0,), "best_gap": 1.0, "selected": "fast",
+            "retried": False, "review": False,
+        })
+
+    def test_wider_search_changes_global_rotations_then_stops_on_success(self):
+        fit, calls = self.search([1.5, 2.0, 0.5])
+        self.assertEqual([call["seed"] for call in calls], [0, 0, 192])
+        self.assertEqual(calls[1]["rotation_count"], 385)
+        self.assertEqual(calls[1]["lambda_regularization"], 1.0)
+        qc = fit.final_parameters["fast_pose"]
+        self.assertEqual(qc["selected"], "wider_1")
+        self.assertTrue(qc["retried"])
+        self.assertFalse(qc["review"])
+
+    def test_full_fallback_and_unresolved_fit_keep_smallest_gap(self):
+        gaps = [3., 2., 1.25, 1.5, 2., 1.75]
+        fit, calls = self.search(gaps)
+        self.assertEqual([call["seed"] for call in calls], [0, 0, 192, 384, 576, 0])
+        self.assertEqual(calls[-1], dict(PoseEMSettings(parallel=False).initializer_kwargs(), with_scale=False))
+        qc = fit.final_parameters["fast_pose"]
+        self.assertEqual(qc["gaps"], tuple(gaps))
+        self.assertEqual(qc["selected"], "wider_1")
+        self.assertEqual(qc["best_gap"], 1.25)
+        self.assertTrue(qc["review"])
+        np.testing.assert_allclose(fit.translation, [[20., -30., 12.5]])
+        fit, _ = self.search(gaps[:-1] + [0.25])
+        self.assertEqual(fit.final_parameters["fast_pose"]["selected"], "standard")
+        self.assertFalse(fit.final_parameters["fast_pose"]["review"])
+
+    def test_invalid_target_or_initializer_cannot_silently_pass(self):
+        for target in (self.mean[:2], np.zeros_like(self.mean), np.full_like(self.mean, np.nan)):
+            with self.assertRaisesRegex(ValueError, "FastPoseEM"):
+                run_fast_pose_em_registration(self.mean, target, self.modes, np.ones(1))
+        with self.assertRaisesRegex(ValueError, "invalid fit"):
+            self.search([np.nan])
+
+
 class PoseEMTemplateIntegrationTest(unittest.TestCase):
+    def test_native_fast_pose_recovers_rotated_scaled_target_in_world_frame(self):
+        try:
+            from rustcpd import pose_initialize
+        except (ImportError, AttributeError):
+            self.skipTest("rustcpd pose-EM API is unavailable")
+        rng = np.random.default_rng(43)
+        mean = rng.normal(size=(80, 3)) * [3., 2., 1.]
+        modes = rng.normal(size=(80, 3, 2)) * 0.01
+        rotation = np.array([[0., 1., 0.], [0., 0., -1.], [-1., 0., 0.]])
+        target = 1.17 * mean @ rotation + [1000., 2000., -3000.]
+        fit = run_fast_pose_em_registration(mean, target, modes, np.ones(2), parallel=False)
+        self.assertEqual(fit.final_parameters["fast_pose"]["selected"], "fast")
+        self.assertAlmostEqual(fit.scale, 1.17, places=6)
+        np.testing.assert_allclose(fit.rotation.T, rotation, atol=1e-6)
+        np.testing.assert_allclose(fit.points, target, rtol=0, atol=1e-6)
+
     def test_native_fixed_scale_flag_and_translation_match_returned_model(self):
         try:
             from rustcpd import pose_initialize
